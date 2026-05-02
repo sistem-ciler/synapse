@@ -1,0 +1,134 @@
+# Matrix SaaS Platform — Local Development Stack
+#
+# FIRST TIME SETUP: run ./scripts/setup-dev.sh before the first `docker-compose up`
+# See README.md for full instructions.
+
+version: "3.8"
+
+services:
+
+  # ── Infrastructure ────────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-matrix}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_dev_only}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-matrix}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # no persistence needed for dev; limits memory to avoid OOM surprises
+    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ── Matrix Homeserver ─────────────────────────────────────────────────────
+
+  synapse:
+    image: ghcr.io/element-hq/synapse:v1.121.0
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      # config/ is a bind-mount so you can edit homeserver.yaml without rebuilding
+      - ./config/synapse:/data
+      # media is a named volume so it survives `docker-compose down`
+      - synapse_media:/data/media_store
+    environment:
+      SYNAPSE_CONFIG_PATH: /data/homeserver.yaml
+      # Match the UID/GID of your local user to avoid permission issues on the bind mount.
+      # Run `id -u` and `id -g` and set these in .env if the defaults (991) don't match.
+      UID: ${SYNAPSE_UID:-991}
+      GID: ${SYNAPSE_GID:-991}
+    ports:
+      - "127.0.0.1:8008:8008"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8008/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── Matrix Web Client ─────────────────────────────────────────────────────
+
+  element-web:
+    image: vectorim/element-web:v1.11.85
+    restart: unless-stopped
+    volumes:
+      - ./config/element/config.json:/app/config.json:ro
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      - synapse
+
+  # ── Phase 2: Admin API (TypeScript / Fastify) ─────────────────────────────
+  # Uncomment once platform/admin-api is scaffolded (Phase 2).
+  #
+  # admin-api:
+  #   build:
+  #     context: ./platform/admin-api
+  #     dockerfile: Dockerfile.dev
+  #   restart: unless-stopped
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #     synapse:
+  #       condition: service_healthy
+  #   environment:
+  #     NODE_ENV: development
+  #     DATABASE_URL: postgresql://${POSTGRES_USER:-matrix}:${POSTGRES_PASSWORD:-changeme_dev_only}@postgres:5432/platform_admin
+  #     SYNAPSE_BASE_URL: http://synapse:8008
+  #     SYNAPSE_ADMIN_TOKEN: ${SYNAPSE_ADMIN_TOKEN:-}
+  #     JWT_SECRET: ${JWT_SECRET:-changeme_dev_only_jwt_secret_min_32_chars}
+  #     PORT: 3000
+  #   volumes:
+  #     - ./platform/admin-api:/app
+  #     - /app/node_modules
+  #   ports:
+  #     - "127.0.0.1:3000:3000"
+
+  # ── Phase 3: Admin Dashboard (Next.js) ────────────────────────────────────
+  # Uncomment once platform/admin-dashboard is scaffolded (Phase 3).
+  #
+  # admin-dashboard:
+  #   build:
+  #     context: ./platform/admin-dashboard
+  #     dockerfile: Dockerfile.dev
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - admin-api
+  #   environment:
+  #     NODE_ENV: development
+  #     NEXT_PUBLIC_API_URL: http://localhost:3000
+  #     PORT: 3001
+  #   volumes:
+  #     - ./platform/admin-dashboard:/app
+  #     - /app/node_modules
+  #     - /app/.next
+  #   ports:
+  #     - "127.0.0.1:3001:3001"
+
+volumes:
+  postgres_data:
+  synapse_media:

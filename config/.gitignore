@@ -1,0 +1,5 @@
+# Runtime Synapse config (copied from homeserver.yaml.template by setup-dev.sh)
+synapse/homeserver.yaml
+
+# Signing keys — NEVER commit these
+synapse/*.signing.key
