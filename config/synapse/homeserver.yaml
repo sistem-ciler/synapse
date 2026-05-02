@@ -1,0 +1,126 @@
+# =============================================================================
+# Synapse homeserver configuration — LOCAL DEVELOPMENT
+# =============================================================================
+# Values tagged !env_var are injected from environment variables at startup.
+# See .env.example for the full variable list.
+#
+# Production configuration: see docs/deployment.md and deploy/k8s/.
+# Full config reference:
+#   https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html
+# =============================================================================
+
+## Server ##
+
+# The domain that appears in all Matrix IDs: @user:localhost, !room:localhost
+# Cannot be changed after the server has stored data.
+server_name: "localhost"
+
+pid_file: /data/homeserver.pid
+
+# Registration is closed; user provisioning goes through the Control Plane API.
+enable_registration: false
+
+registration_shared_secret: !env_var REGISTRATION_SHARED_SECRET
+macaroon_secret_key:        !env_var MACAROON_SECRET_KEY
+form_secret:                !env_var FORM_SECRET
+
+## Networking ##
+
+listeners:
+  # Client-Server and Server-Server (federation) API.
+  # Caddy terminates TLS and forwards here over plain HTTP.
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: ["0.0.0.0"]
+    resources:
+      - names: [client, federation]
+        compress: false
+
+  # Prometheus metrics — only reachable inside the Docker network.
+  - port: 9090
+    type: metrics
+    bind_addresses: ["0.0.0.0"]
+
+## Database ##
+
+database:
+  name: psycopg2
+  txn_limit: 10000
+  args:
+    user:     synapse
+    password: !env_var POSTGRES_PASSWORD
+    database: synapse
+    host:     postgres
+    port:     5432
+    cp_min:   5
+    cp_max:   10
+
+## Redis ##
+
+redis:
+  enabled:  true
+  host:     redis
+  port:     6379
+  password: !env_var REDIS_PASSWORD
+
+## Media ##
+
+media_store_path: /data/media_store
+max_upload_size:  50M
+url_preview_enabled: false
+
+## Logging ##
+
+log_config: /data/log.config.yaml
+
+## Signing key ##
+
+signing_key_path: /data/localhost.signing.key
+
+## Federation ##
+
+# Verify TLS certs on all federation connections.
+federation_verify_certificates: true
+
+# Federation is disabled by default per tenant (Control Plane enables it on request).
+# Uncomment and populate to restrict to an explicit allowlist:
+# federation_domain_allowlist:
+#   - matrix.org
+
+## Metrics ##
+
+enable_metrics: true
+
+## Rate limiting (relaxed for local dev; tighten via Control Plane in production) ##
+
+rc_message:
+  per_second:  50
+  burst_count: 200
+
+rc_registration:
+  per_second:  0.17
+  burst_count: 3
+
+rc_login:
+  address:        { per_second: 0.17, burst_count: 3 }
+  account:        { per_second: 0.17, burst_count: 3 }
+  failed_attempts: { per_second: 0.17, burst_count: 3 }
+
+## Privacy ##
+
+report_stats: false
+
+admin_contact: "mailto:admin@localhost"
+
+## Push ##
+
+push:
+  include_content: false
+
+## Retention ##
+
+# The Control Plane enforces per-room and per-tenant retention policies on top.
+retention:
+  enabled: false
