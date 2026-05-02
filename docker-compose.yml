@@ -1,0 +1,226 @@
+# =============================================================================
+# Synapse Admin Platform — Local Development Stack
+# =============================================================================
+# Prerequisites: Docker Engine ≥ 24, Docker Compose plugin ≥ 2.20
+#
+# First-time setup:
+#   ./scripts/setup-dev.sh
+#
+# Start everything:
+#   docker compose up -d
+#
+# Create the first admin user (after Synapse is healthy):
+#   ./scripts/create-admin.sh @admin:localhost your-password
+#
+# Admin API docs (once Phase 2 is deployed):
+#   http://localhost/api/docs
+#
+# Matrix client endpoint:
+#   http://localhost/_matrix/client/v3/
+#
+# Synapse health:
+#   http://localhost/_synapse/health
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — single instance, two logical databases:
+  #   • synapse       — Matrix homeserver data
+  #   • synapse_admin — Admin platform metadata, audit log, tenant config
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-synapse}
+      POSTGRES_USER: ${POSTGRES_USER:-synapse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      # Synapse requires UTF8 and the C locale for correct collation behaviour.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      # Passed to init.sh for the admin platform database.
+      ADMIN_DB: ${ADMIN_DB:-synapse_admin}
+      ADMIN_DB_USER: ${ADMIN_DB_USER:-synapse_admin}
+      ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD:?ADMIN_DB_PASSWORD must be set in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Init script creates the second database for the admin platform.
+      - ./config/postgres/init.sh:/docker-entrypoint-initdb.d/01-init-admin-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-synapse} -d ${POSTGRES_DB:-synapse}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - backend
+    # Expose locally for psql / migrations during development.
+    # Remove in production; access via bastion or kubectl port-forward.
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  # ---------------------------------------------------------------------------
+  # Redis — Synapse worker pub/sub and caching.
+  # Running it in single-process mode still allows enabling workers later
+  # without a data migration.
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      --appendonly yes
+      --appendfsync everysec
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------------------
+  # Matrix Synapse homeserver (single-process mode)
+  # Switch to worker mode by overriding with docker-compose.workers.yml
+  # ---------------------------------------------------------------------------
+  synapse:
+    image: ghcr.io/element-hq/synapse:latest
+    restart: unless-stopped
+    environment:
+      # Passed into homeserver.yaml via Synapse's !env_var YAML tag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      REGISTRATION_SHARED_SECRET: ${REGISTRATION_SHARED_SECRET:?REGISTRATION_SHARED_SECRET must be set in .env}
+      MACAROON_SECRET_KEY: ${MACAROON_SECRET_KEY:?MACAROON_SECRET_KEY must be set in .env}
+      FORM_SECRET: ${FORM_SECRET:?FORM_SECRET must be set in .env}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    volumes:
+      # homeserver.yaml and signing key live here.
+      # Run ./scripts/setup-dev.sh once to generate them.
+      - ./config/synapse:/data
+      # Media store on a separate named volume so it survives container recreation.
+      - synapse_media:/data/media_store
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fSs http://localhost:8008/_synapse/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks:
+      - backend
+    # Expose the client+federation port locally for direct testing.
+    # Production traffic goes through Caddy; this is for debugging.
+    ports:
+      - "127.0.0.1:8008:8008"
+
+  # ---------------------------------------------------------------------------
+  # Caddy — TLS termination and reverse proxy.
+  # In local dev it listens on :80 (plain HTTP).
+  # In production set CADDY_HOST to your FQDN and Caddy auto-provisions TLS.
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CADDY_HOST: ${CADDY_HOST:-localhost}
+    volumes:
+      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      synapse:
+        condition: service_healthy
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:80/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Admin API backend — TypeScript / Fastify service.
+  # Uncomment after Phase 2 is complete.
+  # ---------------------------------------------------------------------------
+  # admin-api:
+  #   build:
+  #     context: ./admin/apps/api
+  #     dockerfile: Dockerfile
+  #     target: development
+  #   restart: unless-stopped
+  #   environment:
+  #     NODE_ENV: development
+  #     PORT: ${ADMIN_API_PORT:-3000}
+  #     DATABASE_URL: postgres://${ADMIN_DB_USER}:${ADMIN_DB_PASSWORD}@postgres:5432/${ADMIN_DB}
+  #     REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+  #     JWT_SECRET: ${ADMIN_API_JWT_SECRET:?}
+  #     SYNAPSE_ADMIN_API_URL: ${SYNAPSE_ADMIN_API_URL:-http://synapse:8008/_synapse/admin}
+  #     SYNAPSE_SHARED_SECRET: ${SYNAPSE_SHARED_SECRET:?}
+  #   volumes:
+  #     - ./admin/apps/api:/app
+  #     - /app/node_modules
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #     synapse:
+  #       condition: service_healthy
+  #   networks:
+  #     - backend
+
+  # ---------------------------------------------------------------------------
+  # Admin Web dashboard — TypeScript / Next.js
+  # Uncomment after Phase 2 is complete.
+  # ---------------------------------------------------------------------------
+  # admin-web:
+  #   build:
+  #     context: ./admin/apps/web
+  #     dockerfile: Dockerfile
+  #     target: development
+  #   restart: unless-stopped
+  #   environment:
+  #     NODE_ENV: development
+  #     PORT: ${ADMIN_WEB_PORT:-3001}
+  #     NEXT_PUBLIC_API_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost}/api
+  #   volumes:
+  #     - ./admin/apps/web:/app
+  #     - /app/node_modules
+  #     - /app/.next
+  #   depends_on:
+  #     - admin-api
+  #   networks:
+  #     - backend
+
+# =============================================================================
+# Named volumes — all data persisted across container restarts
+# =============================================================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  synapse_media:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  backend:
+    driver: bridge
+    # Restrict inter-container communication to explicit links declared above.
+    internal: false

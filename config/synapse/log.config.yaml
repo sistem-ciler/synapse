@@ -1,0 +1,44 @@
+# =============================================================================
+# Synapse structured logging configuration
+# Outputs JSON to stdout so Docker / container runtimes can ship logs
+# to your log aggregator (Loki, CloudWatch, Datadog, etc.) without a sidecar.
+# =============================================================================
+
+version: 1
+
+formatters:
+  json:
+    class: pythonjsonlogger.jsonlogger.JsonFormatter
+    format: "%(asctime)s %(name)s %(levelname)s %(message)s"
+    datefmt: "%Y-%m-%dT%H:%M:%S"
+
+  # Plain text for local dev — switch handlers.console.formatter to "plain"
+  # if you find JSON hard to read during development.
+  plain:
+    format: "%(asctime)s - %(name)s - %(lineno)d - %(levelname)s - %(request)s - %(message)s"
+
+handlers:
+  console:
+    class: logging.StreamHandler
+    formatter: json
+    stream: ext://sys.stdout
+
+filters:
+  context:
+    (): synapse.logging.context.LoggingContextFilter
+    request: ""
+
+loggers:
+  synapse.storage.SQL:
+    # Log SQL queries at DEBUG level. Noisy — enable only when debugging slow queries.
+    level: WARNING
+
+  twisted:
+    # Twisted's internal logging is very verbose at INFO.
+    level: WARNING
+
+root:
+  level: INFO
+  handlers: [console]
+
+disable_existing_loggers: false

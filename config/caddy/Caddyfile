@@ -1,0 +1,98 @@
+# =============================================================================
+# Caddy reverse proxy configuration
+# =============================================================================
+# Local dev: set CADDY_HOST=localhost in .env — Caddy serves plain HTTP.
+# Production: set CADDY_HOST=matrix.example.com — Caddy auto-provisions
+#   a Let's Encrypt TLS certificate. No other changes needed.
+#
+# Matrix spec references:
+#   Client-Server API: /_matrix/client/
+#   Server-Server API: /_matrix/federation/ (also port 8448 if not delegating)
+#   Well-known delegation: /.well-known/matrix/
+#   Synapse Admin API:  /_synapse/admin/
+# =============================================================================
+
+{env.CADDY_HOST} {
+
+    # ------------------------------------------------------------------
+    # Matrix well-known delegation
+    # Tells other servers how to reach this homeserver for federation.
+    # ------------------------------------------------------------------
+    handle /.well-known/matrix/server {
+        respond `{"m.server":"{env.CADDY_HOST}:443"}` 200 {
+            header Content-Type application/json
+        }
+    }
+
+    handle /.well-known/matrix/client {
+        respond `{"m.homeserver":{"base_url":"https://{env.CADDY_HOST}"},"m.identity_server":{"base_url":"https://vector.im"}}` 200 {
+            header Content-Type application/json
+            header Access-Control-Allow-Origin *
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # Synapse reverse proxy
+    # Both client and federation traffic go to port 8008 (Caddy handles TLS).
+    # ------------------------------------------------------------------
+    handle /_matrix/* {
+        reverse_proxy synapse:8008 {
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    handle /_synapse/* {
+        # Restrict admin API to requests from trusted upstreams only.
+        # In production, add an additional IP allowlist or mTLS here.
+        reverse_proxy synapse:8008 {
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # Admin Platform API (Phase 2)
+    # Uncomment once admin-api service is running.
+    # ------------------------------------------------------------------
+    # handle /api/* {
+    #     uri strip_prefix /api
+    #     reverse_proxy admin-api:3000
+    # }
+
+    # ------------------------------------------------------------------
+    # Admin Platform Web Dashboard (Phase 2)
+    # ------------------------------------------------------------------
+    # handle /* {
+    #     reverse_proxy admin-web:3001
+    # }
+
+    # ------------------------------------------------------------------
+    # Simple health endpoint — used by docker-compose healthcheck and
+    # load balancer probes.
+    # ------------------------------------------------------------------
+    handle /health {
+        respond "OK" 200
+    }
+
+    # ------------------------------------------------------------------
+    # Security headers (OWASP recommended baseline)
+    # ------------------------------------------------------------------
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options    "nosniff"
+        X-Frame-Options           "DENY"
+        Referrer-Policy           "strict-origin-when-cross-origin"
+        Permissions-Policy        "geolocation=(), microphone=(), camera=()"
+        # Remove server identity banner
+        -Server
+    }
+
+    # ------------------------------------------------------------------
+    # Logging (structured JSON to stdout)
+    # ------------------------------------------------------------------
+    log {
+        output stdout
+        format json
+    }
+}

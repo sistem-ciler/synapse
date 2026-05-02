@@ -36,6 +36,11 @@ __pycache__/
 /uploads
 /homeserver-config-overrides.d
 
+# Admin platform runtime secrets — never commit these
+/.env
+/config/synapse/*.signing.key
+/config/synapse/*.pid
+
 # For direnv users
 /.envrc
 .direnv/
