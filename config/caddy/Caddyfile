@@ -1,0 +1,92 @@
+# =============================================================================
+# Caddy reverse proxy — Matrix SaaS Platform
+# =============================================================================
+# Local dev : CADDY_HOST=localhost → plain HTTP on :80, no TLS
+# Hetzner   : CADDY_HOST=your-domain.com → Caddy auto-provisions TLS via
+#             Let's Encrypt (ACME HTTP-01 challenge). No extra config needed.
+#
+# Matrix spec references:
+#   Client-Server API  /_matrix/client/
+#   Server-Server API  /_matrix/federation/
+#   Well-known         /.well-known/matrix/
+#   Admin API          /_synapse/admin/
+# =============================================================================
+
+{env.CADDY_HOST} {
+
+    # ------------------------------------------------------------------
+    # Matrix well-known delegation
+    # {scheme} evaluates to "http" in local dev and "https" in production,
+    # so no Caddyfile change is needed between environments.
+    # ------------------------------------------------------------------
+    handle /.well-known/matrix/server {
+        respond `{{"m.server":"{env.CADDY_HOST}:443"}}` 200 {
+            header Content-Type application/json
+        }
+    }
+
+    handle /.well-known/matrix/client {
+        respond `{{"m.homeserver":{{"base_url":"{scheme}://{env.CADDY_HOST}"}},"m.identity_server":{{"base_url":""}}}}` 200 {
+            header Content-Type  application/json
+            header Access-Control-Allow-Origin *
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # Synapse — client and federation traffic
+    # ------------------------------------------------------------------
+    handle /_matrix/* {
+        reverse_proxy synapse:8008 {
+            header_up X-Forwarded-For   {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    handle /_synapse/* {
+        # In production add an IP allowlist or mTLS here to restrict Admin API access.
+        reverse_proxy synapse:8008 {
+            header_up X-Forwarded-For   {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # Control Plane API                                       [Phase 2]
+    # ------------------------------------------------------------------
+    # handle /api/* {
+    #     uri strip_prefix /api
+    #     reverse_proxy control-plane-api:3000
+    # }
+
+    # ------------------------------------------------------------------
+    # Element Web — serve through Caddy in production       [Phase 2]
+    # For Phase 1, Element Web is on :8080 directly.
+    # ------------------------------------------------------------------
+    # handle /* {
+    #     reverse_proxy element-web:80
+    # }
+
+    # ------------------------------------------------------------------
+    # Health probe — used by docker-compose and future load balancer
+    # ------------------------------------------------------------------
+    handle /health {
+        respond "OK" 200
+    }
+
+    # ------------------------------------------------------------------
+    # OWASP recommended security headers
+    # ------------------------------------------------------------------
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options    "nosniff"
+        X-Frame-Options           "DENY"
+        Referrer-Policy           "strict-origin-when-cross-origin"
+        Permissions-Policy        "geolocation=(), microphone=(), camera=()"
+        -Server
+    }
+
+    log {
+        output stdout
+        format json
+    }
+}

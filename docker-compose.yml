@@ -1,0 +1,220 @@
+# =============================================================================
+# Matrix SaaS Platform — Local Development Stack
+# =============================================================================
+# Prerequisites: Docker Engine >= 24, Docker Compose plugin >= 2.20
+#
+# First-time setup (run ONCE before first `docker compose up`):
+#   ./scripts/setup-dev.sh
+#
+# Start the stack:
+#   docker compose up -d
+#
+# Create the first platform admin (once Synapse is healthy):
+#   ./scripts/create-admin.sh @admin:localhost "your-strong-password"
+#
+# Architecture note:
+#   In production EACH TENANT gets its own isolated Synapse instance,
+#   provisioned automatically by the Control Plane (Phase 2).
+#   This stack runs ONE exemplar tenant for local development.
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16
+  # Two logical databases on one instance (shared in dev; separated in prod):
+  #   synapse   — Matrix homeserver state
+  #   platform  — Control plane: tenants, subscriptions, audit log, billing
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:              ${POSTGRES_DB:-synapse}
+      POSTGRES_USER:            ${POSTGRES_USER:-synapse}
+      POSTGRES_PASSWORD:        ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS:     "--encoding=UTF8 --locale=C"
+      PLATFORM_DB:              ${PLATFORM_DB:-platform}
+      PLATFORM_DB_USER:         ${PLATFORM_DB_USER:-platform}
+      PLATFORM_DB_PASSWORD:     ${PLATFORM_DB_PASSWORD:?Set PLATFORM_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./config/postgres/init.sh:/docker-entrypoint-initdb.d/01-init-platform-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-synapse} -d ${POSTGRES_DB:-synapse}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - backend
+    # Loopback only — use psql or a GUI client for dev DB access.
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 — Synapse worker pub/sub + platform session cache
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      --appendonly yes
+      --appendfsync everysec
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------------------
+  # Synapse v1.121.0 — Matrix homeserver (single-process mode)
+  # Worker mode is enabled per-tenant in production via a separate compose overlay.
+  # ---------------------------------------------------------------------------
+  synapse:
+    image: ghcr.io/element-hq/synapse:v1.121.0
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD:          ${POSTGRES_PASSWORD:?}
+      REGISTRATION_SHARED_SECRET: ${REGISTRATION_SHARED_SECRET:?}
+      MACAROON_SECRET_KEY:        ${MACAROON_SECRET_KEY:?}
+      FORM_SECRET:                ${FORM_SECRET:?}
+      REDIS_PASSWORD:             ${REDIS_PASSWORD:?}
+    volumes:
+      - ./config/synapse:/data
+      - synapse_media:/data/media_store
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fSs http://localhost:8008/_synapse/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks:
+      - backend
+    # Loopback only — production traffic goes through Caddy.
+    ports:
+      - "127.0.0.1:8008:8008"
+
+  # ---------------------------------------------------------------------------
+  # Element Web v1.11.85 — Matrix reference client
+  # Local dev: http://localhost:8080
+  # Production: proxied through Caddy (see Caddyfile Phase 2 block)
+  # ---------------------------------------------------------------------------
+  element-web:
+    image: vectorim/element-web:v1.11.85
+    restart: unless-stopped
+    volumes:
+      - ./config/element/config.json:/app/config.json:ro
+    depends_on:
+      - synapse
+    networks:
+      - backend
+    ports:
+      - "127.0.0.1:8080:80"
+
+  # ---------------------------------------------------------------------------
+  # Caddy 2 — TLS termination and reverse proxy
+  # Local dev  : plain HTTP on :80  (CADDY_HOST=localhost)
+  # Hetzner VPS: set CADDY_HOST=your-domain.com → auto Let's Encrypt TLS
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CADDY_HOST: ${CADDY_HOST:-localhost}
+    volumes:
+      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      synapse:
+        condition: service_healthy
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/health | grep -q OK"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Control Plane API — TypeScript / Fastify                          [Phase 2]
+  # Manages tenant lifecycle, subscriptions, audit log, key rotation
+  # ---------------------------------------------------------------------------
+  # control-plane-api:
+  #   build:
+  #     context: ./platform/control-plane-api
+  #     dockerfile: Dockerfile
+  #     target: development
+  #   restart: unless-stopped
+  #   environment:
+  #     NODE_ENV:              development
+  #     PORT:                  ${CONTROL_PLANE_API_PORT:-3000}
+  #     DATABASE_URL:          postgres://${PLATFORM_DB_USER}:${PLATFORM_DB_PASSWORD}@postgres:5432/${PLATFORM_DB}
+  #     REDIS_URL:             redis://:${REDIS_PASSWORD}@redis:6379
+  #     JWT_SECRET:            ${CONTROL_PLANE_JWT_SECRET:?}
+  #     SYNAPSE_ADMIN_API_URL: http://synapse:8008/_synapse/admin
+  #     SYNAPSE_SHARED_SECRET: ${REGISTRATION_SHARED_SECRET:?}
+  #     STRIPE_SECRET_KEY:     ${STRIPE_SECRET_KEY:-}
+  #     STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  #   volumes:
+  #     - ./platform/control-plane-api:/app
+  #     - /app/node_modules
+  #   depends_on:
+  #     postgres: { condition: service_healthy }
+  #     synapse:  { condition: service_healthy }
+  #   networks:
+  #     - backend
+  #   ports:
+  #     - "127.0.0.1:3000:3000"
+
+  # ---------------------------------------------------------------------------
+  # Admin Dashboard — Next.js                                         [Phase 3]
+  # Tenant management, user management, audit log UI
+  # ---------------------------------------------------------------------------
+  # admin-dashboard:
+  #   build:
+  #     context: ./platform/admin-dashboard
+  #     dockerfile: Dockerfile
+  #     target: development
+  #   restart: unless-stopped
+  #   environment:
+  #     NODE_ENV:                 development
+  #     PORT:                     ${ADMIN_DASHBOARD_PORT:-3001}
+  #     NEXT_PUBLIC_API_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost}/api
+  #   volumes:
+  #     - ./platform/admin-dashboard:/app
+  #     - /app/node_modules
+  #     - /app/.next
+  #   depends_on:
+  #     - control-plane-api
+  #   networks:
+  #     - backend
+  #   ports:
+  #     - "127.0.0.1:3001:3001"
+
+volumes:
+  postgres_data:
+  redis_data:
+  synapse_media:
+  caddy_data:
+  caddy_config:
+
+networks:
+  backend:
+    driver: bridge
